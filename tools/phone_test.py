@@ -179,6 +179,8 @@ check("the report names it", "not allowed while driving" in report and "(chat)" 
 swipe(); swipe(); shot("9_report_end")
 tap("Send the report"); time.sleep(3); shot("10_send")
 sh("input keyevent 4"); time.sleep(1); tap("Back"); time.sleep(1); top()
+time.sleep(5)
+check("the window \"Send\" is not counted as another app", "Not allowed today: 1 time" in texts() and "IntentResolver" not in texts(), texts())
 tap("☀ Day"); time.sleep(2); shot("11_day")
 tap("☾ Night"); time.sleep(1)
 
