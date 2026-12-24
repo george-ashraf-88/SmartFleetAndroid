@@ -11,6 +11,7 @@ import com.smartfleet.driver.driving.FrontApp
 import com.smartfleet.driver.driving.PhoneUse
 import com.smartfleet.driver.driving.PhoneUseMonitor
 import com.smartfleet.driver.driving.PhoneUseMonitor.Signal
+import com.smartfleet.driver.driving.SpeedFromPositions
 import com.smartfleet.driver.driving.Watched
 import com.smartfleet.driver.valhalla.GeoPoint
 import java.io.File
@@ -64,6 +65,24 @@ class PhoneUseWhileDrivingTest {
         assertFalse(detector.isDriving)
         detector.onFix(80f, 200f, 31_000); detector.onFix(80f, 200f, 32_000)
         assertFalse("bad GPS does not count", detector.isDriving)
+    }
+
+    @Test fun aPhoneThatSendsNoSpeedStillShowsTheDrive() {
+        val speed = SpeedFromPositions()
+        val detector = DrivingDetector()
+        fun at(second: Int, meters: Double) = speed.onFix(GeoPoint(30.0105 + meters / 111_195.0, 30.9867), 5f, second * 1000L)
+        assertNull("one position says nothing", at(0, 0.0))
+        for (second in 1..60) {     // lying still: the position jumps up to 8 m
+            val kmh = at(second, if (second % 2 == 0) 0.0 else 8.0)
+            detector.onFix(kmh, 5f, second * 1000L)
+            assertTrue(kmh == null || kmh == 0f)
+        }
+        assertFalse(detector.isDriving)
+        var last: Float? = null
+        for (second in 61..80) { last = at(second, (second - 60) * 15.0); detector.onFix(last, 5f, second * 1000L) }
+        assertEquals(54f, last!!, 1f)
+        assertTrue(detector.isDriving)
+        assertNull("after a tunnel the old position does not count", at(200, 3000.0))
     }
 
     @Test fun drivingTrafficLightAndTunnel() {
