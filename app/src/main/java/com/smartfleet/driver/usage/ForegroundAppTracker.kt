@@ -30,7 +30,10 @@ class ForegroundAppTracker(private val context: Context) {
         "com.transsion.XOSLauncher"
     )
 
+    /** Android's own small windows over an app: they do not count as another app. */
     private val transientPackages = setOf(
+        "android",                              // "Share with..." and "Open with..."
+        "com.android.intentresolver",           // the same since Android 14
         "com.google.android.inputmethod.latin",
         "com.android.inputmethod.latin",
         "com.samsung.android.honeyboard",
