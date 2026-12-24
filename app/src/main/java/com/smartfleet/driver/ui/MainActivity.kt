@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
@@ -19,16 +20,27 @@ import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.widget.SwitchCompat
+import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import com.smartfleet.driver.service.LiveState
 import com.smartfleet.driver.service.SmartFleetService
 import com.smartfleet.driver.usage.UsageAccess
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import kotlin.math.roundToInt
 
 class MainActivity : AppCompatActivity() {
     private val prefs by lazy { getSharedPreferences(SmartFleetService.PREFS, MODE_PRIVATE) }
     private var darkMode = true
     private lateinit var themeButton: Button
+    private lateinit var liveDot: TextView
     private lateinit var connectionTitle: TextView
     private lateinit var connectionDetail: TextView
+    private lateinit var phoneTitle: TextView
+    private lateinit var phoneDetail: TextView
+    private lateinit var appsTitle: TextView
+    private lateinit var appsDetail: TextView
     private lateinit var roadLimitTitle: TextView
     private lateinit var roadLimitDetail: TextView
     private lateinit var carInput: EditText
@@ -40,17 +52,23 @@ class MainActivity : AppCompatActivity() {
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
-    ) {
+    ) { answers ->
+        // After two refusals Android does not ask again and the button would do nothing: open the app's settings instead.
+        val blocked = answers.filterValues { !it }.keys.any {
+            it != Manifest.permission.POST_NOTIFICATIONS && !ActivityCompat.shouldShowRequestPermissionRationale(this, it)
+        }
+        if (blocked) {
+            actionHint.text = "If Android did not ask, open Permissions on the page that just appeared and allow it there."
+            startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null)))
+        }
         refreshStatus()
         updateRunningService()
     }
 
     private val refreshRunnable = object : Runnable {
         override fun run() {
-            if (!isFinishing && ::connectionTitle.isInitialized) {
-                refreshStatus()
-                window.decorView.postDelayed(this, 1200L)
-            }
+            refreshStatus()
+            window.decorView.postDelayed(this, 1000L)
         }
     }
 
@@ -115,7 +133,7 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        val liveDot = TextView(this).apply {
+        liveDot = TextView(this).apply {
             text = "●"
             textSize = 16f
             setTextColor(color("#F4B860"))
@@ -130,7 +148,21 @@ class MainActivity : AppCompatActivity() {
         connectionCard.addView(connectionTitle)
         connectionCard.addView(connectionDetail)
         page.addView(connectionCard)
-        page.addView(gap(14))
+        page.addView(gap(18))
+
+        page.addView(sectionTitle("ON THIS PHONE"))
+        val phoneCard = card()
+        phoneTitle = text("No position yet", 20, color("#F4F7FC"), true)
+        phoneDetail = text("", 12, color("#9BAAC0"), false).apply { setPadding(0, dp(5), 0, dp(12)) }
+        appsTitle = text("", 14, color("#C7D2E2"), true).apply { setPadding(0, dp(12), 0, 0) }
+        appsDetail = text("", 12, color("#9BAAC0"), false).apply { setPadding(0, dp(5), 0, 0) }
+        phoneCard.addView(phoneTitle)
+        phoneCard.addView(phoneDetail)
+        phoneCard.addView(divider())
+        phoneCard.addView(appsTitle)
+        phoneCard.addView(appsDetail)
+        page.addView(phoneCard)
+        page.addView(gap(18))
 
         page.addView(sectionTitle("ROAD INTELLIGENCE"))
         val roadCard = card()
@@ -181,19 +213,19 @@ class MainActivity : AppCompatActivity() {
         }
         sharingCard.addView(switchRow(
             "GPS location",
-            "Send your phone's location to the ESP32 while connected.",
+            "Show your position and speed here, and send them to the ESP32 while it is connected.",
             gpsSwitch
         ))
         sharingCard.addView(divider())
         sharingCard.addView(switchRow(
             "App usage",
-            "Send app name and usage duration. Requires Android Usage Access.",
+            "Show which apps were used and how long, and send it to the ESP32 while it is connected. Requires Android Usage Access.",
             usageSwitch
         ))
         sharingCard.addView(divider())
         sharingCard.addView(switchRow(
             "OpenStreetMap road intelligence",
-            "Match your GPS trace to an OSM road. Send its posted speed limit when mapped; otherwise send an unknown limit.",
+            "Match your GPS trace to an OSM road and show its posted speed limit when mapped; otherwise the limit is unknown. Needs internet.",
             roadSwitch
         ))
         page.addView(sharingCard)
@@ -236,7 +268,7 @@ class MainActivity : AppCompatActivity() {
         }
         privacyCard.addView(text("PHONE  →  ESP32 ONLY", 11, color("#42D6B2"), true))
         privacyCard.addView(text(
-            "SmartFleet sends only the data you enable above. The phone does not read vehicle status, receive LIVE updates, or receive vehicle events.",
+            "The app works on its own. When the ESP32 is near, SmartFleet sends it only the data you enable above. The phone does not read vehicle status, receive LIVE updates, or receive vehicle events. For the speed limit, your last positions are sent to the public Valhalla road service.",
             12, color("#9BAAC0"), false
         ).apply { setPadding(0, dp(7), 0, 0) })
         page.addView(privacyCard)
@@ -265,7 +297,6 @@ class MainActivity : AppCompatActivity() {
             refreshStatus()
         }
         refreshStatus()
-        window.decorView.post(refreshRunnable)
     }
 
     private fun startSharing() {
@@ -281,8 +312,9 @@ class MainActivity : AppCompatActivity() {
             requestRuntimePermissions()
             return
         }
-        if ((shareGps || shareRoad) && !hasLocationPermission()) {
-            actionHint.text = "Location permission is required for GPS or road intelligence."
+        if (needsLocationPermission() && !hasLocationPermission()) {
+            actionHint.text = if (shareGps || shareRoad) "Location permission is required for GPS or road intelligence."
+                else "Android 11 and older need the location permission to find the ESP32 over Bluetooth."
             requestRuntimePermissions()
             return
         }
@@ -291,7 +323,7 @@ class MainActivity : AppCompatActivity() {
             startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
             return
         }
-        val car = carInput.text.toString().trim().ifBlank { "NU-001" }
+        val car = typedCarNumber()
         prefs.edit()
             .putString(SmartFleetService.KEY_CAR, car)
             .putBoolean(SmartFleetService.KEY_SERVICE_ACTIVE, true)
@@ -299,7 +331,7 @@ class MainActivity : AppCompatActivity() {
         val intent = Intent(this, SmartFleetService::class.java)
             .putExtra(SmartFleetService.EXTRA_CAR_NUMBER, car)
         ContextCompat.startForegroundService(this, intent)
-        actionHint.text = "Starting secure, one-way phone-to-ESP32 sharing…"
+        actionHint.text = "Starting one-way sharing. The app also works without the ESP32."
         refreshStatus()
     }
 
@@ -311,8 +343,16 @@ class MainActivity : AppCompatActivity() {
         refreshStatus()
     }
 
+    private fun typedCarNumber() = carInput.text.toString().trim().ifBlank { SmartFleetService.DEFAULT_CAR }
+
     private fun updateRunningService() {
         if (prefs.getBoolean(SmartFleetService.KEY_SERVICE_ACTIVE, false)) {
+            // Android 14 stops an app that starts this service without the Bluetooth permission.
+            if (!hasBluetoothPermissions()) {
+                stopSharing()
+                actionHint.text = "Sharing stopped: the Bluetooth permission was taken back. Allow it and press Start."
+                return
+            }
             val intent = Intent(this, SmartFleetService::class.java).setAction(SmartFleetService.ACTION_UPDATE_SETTINGS)
             ContextCompat.startForegroundService(this, intent)
         }
@@ -327,7 +367,7 @@ class MainActivity : AppCompatActivity() {
             requested += Manifest.permission.ACCESS_FINE_LOCATION
             requested += Manifest.permission.ACCESS_COARSE_LOCATION
         }
-        if (gpsSwitch.isChecked || roadSwitch.isChecked) {
+        if (needsLocationPermission()) {
             requested += Manifest.permission.ACCESS_FINE_LOCATION
             requested += Manifest.permission.ACCESS_COARSE_LOCATION
         }
@@ -335,23 +375,32 @@ class MainActivity : AppCompatActivity() {
         permissionLauncher.launch(requested.distinct().toTypedArray())
     }
 
+    /** GPS and road lookup need it; Android 11 and older also need it for a Bluetooth search. */
+    private fun needsLocationPermission() = gpsSwitch.isChecked || roadSwitch.isChecked || Build.VERSION.SDK_INT < 31
+
     private fun refreshStatus() {
         val locationGranted = hasLocationPermission()
         val bluetoothGranted = hasBluetoothPermissions()
         val usageGranted = UsageAccess.isGranted(this)
         permissionSummary.text = "Bluetooth: " + granted(bluetoothGranted) +
-            "\nLocation: " + (if (gpsSwitch.isChecked || roadSwitch.isChecked) granted(locationGranted) else "Not required (GPS sharing OFF)") +
+            "\nLocation: " + (if (needsLocationPermission()) granted(locationGranted) else "Not required (GPS sharing OFF)") +
             "\nRoad lookup: OpenStreetMap + Valhalla (no API key)" +
             "\nUsage Access: " + (if (usageSwitch.isChecked) granted(usageGranted) else "Not required (App usage OFF)")
 
         val status = prefs.getString(SmartFleetService.KEY_STATUS, "Not connected") ?: "Not connected"
-        connectionTitle.text = when {
-            status.contains("Connected", true) || status.contains("Ready", true) -> "Connected"
-            status.contains("Searching", true) || status.contains("Looking", true) -> "Searching for ESP32"
-            status.contains("Sharing stopped", true) -> "Sharing stopped"
-            else -> status
+        connectionTitle.text = when (LiveState.link) {
+            LiveState.Link.CONNECTED -> "Connected"
+            LiveState.Link.SEARCHING -> "Searching for ESP32"
+            LiveState.Link.OFF -> if (status.contains("Sharing stopped", true)) "Sharing stopped" else "Not connected"
         }
-        connectionDetail.text = status
+        liveDot.setTextColor(color(when (LiveState.link) {
+            LiveState.Link.CONNECTED -> "#42D6B2"
+            LiveState.Link.SEARCHING -> "#F4B860"
+            LiveState.Link.OFF -> "#70819A"
+        }))
+        connectionDetail.text = if (LiveState.link == LiveState.Link.SEARCHING)
+            status + "\nThe app keeps working on this phone without it." else status
+        refreshPhoneCard()
 
         val speedLimit = prefs.getInt(SmartFleetService.KEY_ROAD_LIMIT_KMH, 0)
         val roadName = prefs.getString(SmartFleetService.KEY_ROAD_NAME, "").orEmpty()
@@ -364,6 +413,7 @@ class MainActivity : AppCompatActivity() {
         }
         val roadDetails = listOf(roadName, roadType).filter { it.isNotBlank() }.joinToString(" • ")
         roadLimitDetail.text = when {
+            LiveState.roadStatus.isNotBlank() -> listOf(LiveState.roadStatus, roadDetails).filter { it.isNotBlank() }.joinToString("\n")
             roadDetails.isNotBlank() -> roadDetails
             roadStale -> "No fresh road match yet. Move at least 35 m to request a new lookup."
             speedLimit == 0 -> "The road was matched, but no posted speed limit is mapped in OSM."
@@ -371,11 +421,51 @@ class MainActivity : AppCompatActivity() {
         }
 
         actionHint.text = if (prefs.getBoolean(SmartFleetService.KEY_SERVICE_ACTIVE, false)) {
-            "Sharing service is active. Switches below control each data stream."
+            "Sharing is active. The switches above control each data stream."
         } else if (actionHint.text.isNullOrBlank()) {
             "Sharing is currently off."
         } else actionHint.text
     }
+
+    private fun refreshPhoneCard() {
+        val running = LiveState.link != LiveState.Link.OFF
+        val fix = LiveState.fix
+        phoneTitle.text = when {
+            !running -> "Press Start sharing"
+            !gpsSwitch.isChecked && !roadSwitch.isChecked -> "GPS is switched off"
+            fix == null -> "No position yet"
+            fix.speedKmh == null -> "Position found"
+            else -> fix.speedKmh.roundToInt().toString() + " km/h"
+        }
+        phoneDetail.text = when {
+            !running -> "Your speed, position and used apps appear here."
+            fix != null -> String.format(
+                Locale.US, "%.5f, %.5f  •  ±%.0f m  •  %d s ago",
+                fix.latitude, fix.longitude, fix.accuracyMeters,
+                ((System.currentTimeMillis() - fix.atMillis) / 1000L).coerceAtLeast(0L)
+            )
+            else -> LiveState.gpsProblem
+        }
+        val recent = LiveState.recentApps
+        appsTitle.text = when {
+            !usageSwitch.isChecked -> "App usage is switched off"
+            LiveState.currentApp != null -> "In front now: " + LiveState.currentApp
+            else -> "Apps used since Start"
+        }
+        appsDetail.text = when {
+            !usageSwitch.isChecked -> ""
+            recent.isEmpty() -> if (running) "None yet. Open another app for a few seconds and come back." else "None"
+            else -> recent.joinToString("\n") { use ->
+                clock.format(Date(use.endedAtMillis)) + "  " + use.label + ", " + duration(use.seconds) +
+                    (use.speedKmh?.let { ", at " + it.roundToInt() + " km/h" } ?: "")
+            }
+        }
+    }
+
+    private val clock = SimpleDateFormat("HH:mm", Locale.US)
+
+    private fun duration(seconds: Long) =
+        if (seconds < 60) seconds.toString() + " s" else (seconds / 60).toString() + " min " + seconds % 60 + " s"
 
     private fun hasLocationPermission() =
         ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
@@ -485,14 +575,16 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        if (::connectionTitle.isInitialized) {
-            refreshStatus()
-            updateRunningService()
-        }
+        updateRunningService()
+        window.decorView.removeCallbacks(refreshRunnable)
+        window.decorView.post(refreshRunnable)
     }
 
-    override fun onDestroy() {
-        if (::connectionTitle.isInitialized) window.decorView.removeCallbacks(refreshRunnable)
-        super.onDestroy()
+    override fun onPause() {
+        window.decorView.removeCallbacks(refreshRunnable)       // nothing to draw while the app is not on the screen
+        if (!prefs.getBoolean(SmartFleetService.KEY_SERVICE_ACTIVE, false)) {
+            prefs.edit().putString(SmartFleetService.KEY_CAR, typedCarNumber()).apply()     // keep what was typed
+        }
+        super.onPause()
     }
 }
