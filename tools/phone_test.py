@@ -23,7 +23,7 @@ def sh(command):
 
 
 def check(name, ok, info=""):
-    print(("ok    " if ok else "FAIL  ") + name + ("" if ok else "   [%s]" % str(info)[:900]), flush=True)
+    print(("ok    " if ok else "FAIL  ") + name + ("" if ok else "   [%s]" % str(info)[:8000]), flush=True)
     if not ok:
         failed.append(name)
 
@@ -89,23 +89,50 @@ def alive():
     return "isForeground=true" in sh("dumpsys activity services " + APP)
 
 
+def gps_source():
+    """Android's own test GPS. If this Android refuses it: the GPS of the emulator."""
+    sh("logcat -G 8M")
+    for root in (False, True):
+        if root:
+            print(adb("root").decode()); time.sleep(4); adb("wait-for-device")
+        print(sh("appops set com.android.shell android:mock_location allow 2>&1; appops set --uid %d android:mock_location allow 2>&1;"
+                 "cmd location providers add-test-provider gps 2>&1; cmd location providers set-test-provider-enabled gps true 2>&1;"
+                 "cmd location providers set-test-provider-location gps --location 30.0105,30.9867 --accuracy 5 2>&1"
+                 % (0 if root else 2000))[-900:])
+        seen = [line.strip() for line in sh("dumpsys location").splitlines() if "30.0105" in line]
+        print("gps:", "root" if root else "shell", seen[:2])
+        if seen:
+            return "test"
+    return "emulator"
+
+
 class Car(threading.Thread):
-    """Invented GPS: one position per second, 54 km/h to the north, or standing."""
-    def __init__(self):
+    """Invented GPS: one position per second, 54 km/h to the north, or standing. It sends no speed: the app has to find it."""
+    def __init__(self, source):
         super().__init__(daemon=True)
-        self.kmh, self.lat = 0.0, 30.0105
+        self.kmh, self.lat, self.source, self.sent = 0.0, 30.0105, source, 0
 
     def run(self):
+        last = time.time()
         while True:
-            self.lat += self.kmh / 3.6 / 111195.0
-            adb("emu", "geo", "fix", "30.986700", "%.6f" % self.lat, "30", "10", "%.2f" % (self.kmh / 1.852))
-            time.sleep(1)
+            now = time.time()
+            self.lat += self.kmh / 3.6 * (now - last) / 111195.0
+            last = now
+            if self.source == "test":
+                answer = sh("cmd location providers set-test-provider-location gps --location %.6f,30.986700 --accuracy 5 2>&1" % self.lat)
+            else:
+                answer = adb("emu", "geo", "fix", "30.986700", "%.6f" % self.lat).decode()
+            self.sent += 1
+            if self.sent == 1 or (answer.strip() not in ("", "OK") and self.sent % 20 == 0):
+                print("gps answer:", answer.strip()[:300], flush=True)
+            time.sleep(max(0.0, 1.0 - (time.time() - now)))
 
 
 print(adb("install", "-r", "-g", sys.argv[1], timeout=240).decode())
 sh("appops set %s GET_USAGE_STATS allow" % APP)
 sh("settings put secure location_mode 3; svc bluetooth enable; svc power stayon true; input keyevent 82")
-car = Car(); car.start()
+system = sh("pidof system_server").strip()
+car = Car(gps_source()); car.start()
 adb("logcat", "-c")
 
 print("-- start")
@@ -125,7 +152,7 @@ check("standing car: not driving", "Not driving" in texts(), texts())
 print("-- drive")
 car.kmh = 54.0; time.sleep(12)
 now = texts(); shot("4_driving")
-check("speed is shown", re.search(r"5\d km/h", now) is not None, now)
+check("speed is shown", re.search(r"[456]\d km/h", now) is not None, now)
 check("driving is noticed", "Driving, phone use is OK" in now, now)
 installed = sh("pm list packages")
 chat = "com.google.android.apps.messaging" if "com.google.android.apps.messaging" in installed else "com.android.messaging"
@@ -168,9 +195,14 @@ sh("pm grant %s android.permission.BLUETOOTH_CONNECT" % APP)
 check("the drive is still in the log", "drive\t" in log(), log())
 
 crash = adb("logcat", "-d", "-b", "crash").decode("utf-8", "ignore")
-mine = [part for part in crash.split("FATAL EXCEPTION") if APP in part]
+parts = crash.split("FATAL EXCEPTION")
+mine = [part for part in parts if APP in part and "DeadSystemException" not in part]
 check("no crash", not mine, "".join(mine)[:3000])
+check("Android itself did not restart", system == sh("pidof system_server").strip(),
+      "".join(p for p in parts if "SYSTEM PROCESS" in p)[:3000] + "\n".join(
+          line for line in adb("logcat", "-d").decode("utf-8", "ignore").splitlines()
+          if re.search("watchdog|Killing system|lowmemorykiller|DeadObject", line, re.I))[:5000])
 with open("shots/log.txt", "w") as f:
-    f.write(log() + "\n\n" + adb("logcat", "-d", "-s", "SmartFleet", "AndroidRuntime").decode("utf-8", "ignore"))
+    f.write(log() + "\n\n" + adb("logcat", "-d", "SmartFleet:V", "AndroidRuntime:E", "Watchdog:V", "ActivityManager:W", "*:S").decode("utf-8", "ignore"))
 print("\nALL OK" if not failed else "\nFAILED: " + "; ".join(failed))
 sys.exit(1 if failed else 0)
