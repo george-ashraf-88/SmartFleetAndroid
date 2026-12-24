@@ -33,6 +33,7 @@ import com.smartfleet.driver.driving.FrontApp
 import com.smartfleet.driver.driving.LogEntry
 import com.smartfleet.driver.driving.PhoneUse
 import com.smartfleet.driver.driving.PhoneUseMonitor
+import com.smartfleet.driver.driving.SpeedFromPositions
 import com.smartfleet.driver.driving.Watched
 import com.smartfleet.driver.gps.GpsPayload
 import com.smartfleet.driver.ui.MainActivity
@@ -73,6 +74,7 @@ class SmartFleetService : Service() {
     private lateinit var tracker: ForegroundAppTracker
     private val road = RoadTracker()
     private val detector = DrivingDetector()
+    private val speedFromPositions = SpeedFromPositions()
     private val phoneUse = PhoneUseMonitor()
     private val drive = DriveRecorder()
     private val log by lazy { DrivingLog(filesDir) }
@@ -191,14 +193,15 @@ class SmartFleetService : Service() {
     private fun onFix(location: Location) {
         lastLocation = location
         LiveState.gpsProblem = ""
+        val now = System.currentTimeMillis()
+        val fromPositions = speedFromPositions.onFix(GeoPoint(location.latitude, location.longitude), location.accuracy, now)
         LiveState.fix = LiveState.Fix(
             latitude = location.latitude,
             longitude = location.longitude,
             accuracyMeters = location.accuracy,
-            speedKmh = if (location.hasSpeed()) location.speed * 3.6f else null,
-            atMillis = System.currentTimeMillis()
+            speedKmh = if (location.hasSpeed()) location.speed * 3.6f else fromPositions,
+            atMillis = now
         )
-        val now = System.currentTimeMillis()
         detector.onFix(LiveState.fix?.speedKmh, location.accuracy, now)
         LiveState.driving = detector.isDriving
         if (location.accuracy > MAX_ACCURACY_METERS) return
