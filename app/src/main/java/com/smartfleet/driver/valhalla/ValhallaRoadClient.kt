@@ -49,7 +49,7 @@ class ValhallaRoadClient(private val baseUrl: String = PUBLIC_VALHALLA_BASE_URL)
                 setRequestProperty("Accept", "application/json")
                 setRequestProperty("Content-Type", "application/json; charset=utf-8")
                 setRequestProperty("X-Client-Id", "SmartFleetAndroid")
-                setRequestProperty("User-Agent", "SmartFleetAndroid/1.2")
+                setRequestProperty("User-Agent", "SmartFleetAndroid/1.3")
                 setFixedLengthStreamingMode(payload.size)
             }
             try {
