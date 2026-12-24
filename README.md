@@ -1,6 +1,9 @@
 # Smart Fleet Driver Android app
 
-Native Android/Kotlin implementation for the Smart Fleet phone-side BLE client.
+Native Android/Kotlin app for the driver's phone. **It works on its own**: speed, position, road speed limit and used apps are
+shown on the phone. When the car unit (ESP32) is near, the app also sends it this data over Bluetooth (BLE).
+
+Version 1.2.0, 24 December 2026. What changed: see "Changes in 1.2.0" at the end.
 
 ## What is implemented
 
@@ -8,10 +11,11 @@ Native Android/Kotlin implementation for the Smart Fleet phone-side BLE client.
 - Explicit Usage Access settings handoff.
 - Start/Stop foreground service (`location|connectedDevice`).
 - BLE scan filtered by the Smart Fleet service UUID and exact assigned name `SmartFleet-<car number>`.
-- MTU request (517), service discovery, LIVE/EVENT notification subscription, and DRIVER write when a driver ID is entered.
-- GPS location updates at 1 second **only while connected to the assigned BLE car**; fixes worse than 25 m are not transmitted.
-- LIVE-based driving gate: app monitoring runs only while connected and `st == DRIVE` and `spd >= minSpeed` (default 10 km/h).
-- Foreground application session tracking using `UsageStatsManager`/`UsageEvents`; sends one completed session with package, app label, category, duration, and timestamp.
+- MTU request (517) and service discovery. The app only sends: it does not read LIVE/EVENT and does not write DRIVER.
+- GPS location updates at 1 second from Start until Stop, shown on the screen. They are sent only while connected to the car unit; fixes worse than 25 m are shown but not sent.
+- Road name and posted speed limit from OpenStreetMap through the public Valhalla service (needs internet, no key).
+- App-use tracking from Start until Stop. The list on the screen shows the GPS speed at that time. There is no driving gate and no list of allowed apps yet.
+- Foreground application session tracking using `UsageStatsManager`/`UsageEvents`; sends APP_OPEN, APP_ACTIVE (every 5 s), APP_CLOSED with the duration, NO_APP_OPEN, PHONE_OPENED and PHONE_CLOSED.
 - GPS writes use Write Without Response; app-usage writes use Write with Response. GATT writes are serialized.
 - BLE reconnect scan loop at 10-second intervals while sharing is enabled.
 - PHONE_USAGE characteristic UUID ending in `0007`.
@@ -30,7 +34,12 @@ Command line, from this folder:
 
 `gradle :app:assembleDebug`
 
-This source package has not been compiled in the current execution environment: it has Java/Kotlin but no Android SDK, Android Gradle Plugin cache, Gradle installation/wrapper, or network access to download them. Do not treat it as a verified APK until built and installed on a physical Android phone.
+Unit tests (they run on a PC, no phone needed): `gradle :app:testDebugUnitTest`
+
+Without Android Studio: push to GitHub. The workflow `Build Smart Fleet debug APK` builds the APK and offers it
+as the artifact `smartfleet-driver-debug-apk`. Every build is signed with a new debug key, so uninstall the old app first.
+
+Version 1.2.0 was checked with 20 unit tests and with the real service code running against a simulated phone and a simulated ESP32. It has not been built with the Android SDK yet and has not been installed on a phone. Do not treat it as verified until both are done.
 
 ## First phone setup
 
@@ -38,10 +47,10 @@ This source package has not been compiled in the current execution environment: 
 2. Enter the car number exactly as configured in the ESP32 firmware (bench firmware defaults to `NU-001`).
 3. Tap **Grant location and Bluetooth permissions**.
 4. Tap **Enable Usage Access** and enable Smart Fleet Driver in Android Settings.
-5. Tap **START GPS + BLE + APP MONITORING**.
+5. Turn on the switches you want and tap **Start sharing**.
 6. Keep the foreground notification visible. Tracking stops when Stop is pressed or the service is stopped.
 
-Location and app-usage collection are not started until the user presses Start. GPS collection starts only after the BLE car connection is established. App-use monitoring is gated by the ESP32 LIVE `DRIVE` state and the minimum speed threshold.
+Location and app-usage collection are not started until the user presses Start, and stop with Stop. The car unit is not needed. For the speed limit, the last positions (up to 12) are sent to the public Valhalla service.
 
 ## BLE protocol extension
 
@@ -53,7 +62,7 @@ Existing UUIDs and JSON fields are retained from `BLE_PROTOCOL.md`. The added ch
 - Payload: one UTF-8 JSON object per write, e.g.
 
 ```json
-{"car":"NU-001","type":"PHONE_USE","kind":"app","app":"com.whatsapp","label":"WhatsApp","category":"social","dur":18,"t":1765212345,"spd":52,"lat":30.0105,"lon":30.9867}
+{"car":"NU-001","type":"APP_CLOSED","t":1765212363,"kind":"app","app":"com.whatsapp","label":"WhatsApp","category":"social","dur":18,"start":1765212345,"lat":30.010512,"lon":30.986712}
 ```
 
 The payload is normally well below the negotiated MTU. The ESP32 should validate the JSON, retain the original event timestamp, and handle writes only after the GATT connection is established.
@@ -68,22 +77,39 @@ The payload is normally well below the negotiated MTU. The ESP32 should validate
 
 1. Flash the bench sketch to the ESP32-C6; set `CAR_NUMBER` to the car number entered in the app.
 2. Open Serial Monitor at 115200 baud.
-3. Install and start the Android app; wait for `BLE connected` in its status/notification.
+3. Install and start the Android app; wait for **Connected** on its first card.
 4. The ESP32 prints phone GPS JSON approximately once per second (when fix accuracy is <=25 m).
-5. Type `DRIVE`; open a non-allowed app (e.g. WhatsApp) for at least 3 seconds, then switch away. The ESP32 should print a `PHONE USAGE JSON` record with its duration.
-6. Type `PARK`; app-use reports should stop. GPS transmission continues while BLE remains connected, as specified by the GPS screen sharing mode.
-7. Type `CRASH` to test the EVENT notification path.
+5. Open an app (e.g. WhatsApp) for a few seconds, then switch away. The ESP32 should print `APP_OPEN` and then `APP_CLOSED` with its duration.
+6. `DRIVE`, `PARK` and `CRASH` in the sketch are for a later app that reads LIVE and EVENT; this version ignores them.
 
 ## Known limitations / pre-field-test work
 
 - This is a local BLE demo; server sign-in, server policy refresh, and account-to-car authorization are not implemented in this standalone app.
-- Driver ID/name are optional manual bench-test fields. In the production app, populate them from `/api/me` or `/api/token` as specified in `ANDROID_APP_GUIDE.md`.
-- App-use tracking reports completed foreground sessions. Android OEM behavior, multi-window mode, and permission restrictions must be validated on the target handset.
-- The sample ESP32 firmware is not integrated with the vehicle's actual OBD/GPS/event logic.
-- Physical-device testing is required for BLE MTU behavior, background execution, battery optimization, and OEM-specific Usage Access behavior.
+- Sign-in, driver identity, assigned cars, trips, score, crash screen and warnings from the car are not part of this version (see `docs/ANDROID_APP_GUIDE.md`).
+- The production car unit accepts GPS (`0003`) from this app. It does not know `0007` (app use) and `0008` (road) yet, so these two are then shown on the phone only.
 
-## Build APK with GitHub Actions
+## Changes in 1.2.0
 
-This repository includes `.github/workflows/build-debug-apk.yml`. Push the project to a GitHub repository on `main`/`master`, or open **Actions → Build Smart Fleet debug APK → Run workflow**. When the workflow completes successfully, download the `smartfleet-driver-debug-apk` artifact from that run. The artifact contains `app-debug.apk`.
+**Works without the car unit.** Position, speed, road limit and used apps are shown on the new card "ON THIS PHONE" and on the road card.
+In 1.1.0 nothing was shown until an ESP32 was connected.
 
-The workflow is a remote build path; it does not mean an APK has already been compiled or tested. A successful CI build must still be installed and tested on the target Android phone and ESP32-C6 hardware.
+**Fixed:**
+
+| Problem in 1.1.0 | Now |
+|---|---|
+| The screen said "Connected" on a new install and after the link was lost | the real link state is shown, with a coloured dot |
+| An app session ended as soon as another screen of the same app opened (WhatsApp list to chat) | the session lasts until the app is really left |
+| Quick app switches were reported twice | once |
+| Connecting late sent all old app events at once | only new events are sent |
+| Android 14: possible crash when a permission was taken back or Android restarted the service | it takes what is allowed or ends with a reason |
+| Changing the car number while connected kept the old car | it disconnects and searches for the new one |
+| One lost BLE answer could block all sending | the queue goes on after 5 s, keeps only the newest position and never grows without limit |
+| A unit that does not answer blocked the search | given up after 20 s |
+| The remembered speed limit could belong to a neighbouring road, and was shown as stale | remembered per place (11 m) and direction, and counted as current |
+| No internet: a new request every few seconds | a pause of 30 s |
+| Android 11 and older: the ESP32 was never found when only app usage was on | the app asks for the location permission that Android needs for this |
+| Texts still named HERE maps | corrected |
+
+**New:** Stop button in the notification, tap on the notification opens the app, unit tests (`app/src/test`).
+
+The BLE UUIDs, the message types and fields, and the five-byte road packet did not change.
