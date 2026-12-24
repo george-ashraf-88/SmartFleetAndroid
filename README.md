@@ -3,7 +3,24 @@
 Native Android/Kotlin app for the driver's phone. **It works on its own**: speed, position, road speed limit and used apps are
 shown on the phone. When the car unit (ESP32) is near, the app also sends it this data over Bluetooth (BLE).
 
-Version 1.2.0, 24 December 2026. What changed: see "Changes in 1.2.0" at the end.
+Version 1.3.0, 24 December 2026. What changed: see "Changes" at the end.
+
+## Phone use while driving
+
+While the car moves faster than 10 km/h (GPS speed), the app checks which app is in front:
+
+| Fine | Not allowed: warning + report |
+|---|---|
+| maps and navigation (Google Maps, Waze...), Android Auto, phone calls, music | chat (WhatsApp, Messenger, Telegram, SMS, e-mail), social media (Facebook, Instagram, TikTok...), video, games, internet, every other app |
+
+- After 3 seconds the driver gets a sound, a vibration and "Put the phone away", again every 20 seconds.
+- Each use goes into the log on the phone: app, kind, time, seconds, highest speed, place. It is kept for 30 days.
+- **Open the report** shows today, 7 or 30 days: what was not allowed, what was fine, the drives, and *when monitoring was on*. **Send the report** sends it as text with WhatsApp, e-mail or any other app.
+- Standing at a traffic light or parked does not count. The limits (10 km/h, 3 s) are the same as on the Smart Fleet server.
+- **Allow another app while driving** is for an app that the driver needs for work. The report always names these apps.
+
+What it cannot do: tell a driver from a passenger; see a reply that is typed in a notification without opening the app; know
+whether a call is hands-free; send the report by itself (somebody presses Send; it is not connected to the server yet).
 
 ## What is implemented
 
@@ -14,8 +31,8 @@ Version 1.2.0, 24 December 2026. What changed: see "Changes in 1.2.0" at the end
 - MTU request (517) and service discovery. The app only sends: it does not read LIVE/EVENT and does not write DRIVER.
 - GPS location updates at 1 second from Start until Stop, shown on the screen. They are sent only while connected to the car unit; fixes worse than 25 m are shown but not sent.
 - Road name and posted speed limit from OpenStreetMap through the public Valhalla service (needs internet, no key).
-- App-use tracking from Start until Stop. The list on the screen shows the GPS speed at that time. There is no driving gate and no list of allowed apps yet.
-- Foreground application session tracking using `UsageStatsManager`/`UsageEvents`; sends APP_OPEN, APP_ACTIVE (every 5 s), APP_CLOSED with the duration, NO_APP_OPEN, PHONE_OPENED and PHONE_CLOSED.
+- App-use tracking from Start until Stop. The list on the screen shows the GPS speed at that time. Apps are judged only while the car moves (see above).
+- Foreground application session tracking using `UsageStatsManager`/`UsageEvents`; sends APP_OPEN, APP_ACTIVE (every 5 s), APP_CLOSED with the duration, NO_APP_OPEN, PHONE_OPENED and PHONE_CLOSED, and PHONE_USE for each use that is not allowed while driving.
 - GPS writes use Write Without Response; app-usage writes use Write with Response. GATT writes are serialized.
 - BLE reconnect scan loop at 10-second intervals while sharing is enabled.
 - PHONE_USAGE characteristic UUID ending in `0007`.
@@ -37,9 +54,12 @@ Command line, from this folder:
 Unit tests (they run on a PC, no phone needed): `gradle :app:testDebugUnitTest`
 
 Without Android Studio: push to GitHub. The workflow `Build Smart Fleet debug APK` builds the APK and offers it
-as the artifact `smartfleet-driver-debug-apk`. Every build is signed with a new debug key, so uninstall the old app first.
+as the artifact `smartfleet-driver-debug-apk`. From 1.3.0 on, updates install over the old app; 1.2.0 and older must be uninstalled once.
 
-Version 1.2.0 was checked with 20 unit tests and with the real service code running against a simulated phone and a simulated ESP32. It has not been built with the Android SDK yet and has not been installed on a phone. Do not treat it as verified until both are done.
+The workflow also installs the APK on a virtual Android 14 phone, plays a drive with invented GPS (`tools/phone_test.py`) and
+publishes the screenshots as the release `phone-test`. The app is published only when this test passes.
+
+Download of the newest version: https://github.com/george-ashraf-88/SmartFleetAndroid/releases/latest/download/SmartFleet-Driver.apk
 
 ## First phone setup
 
@@ -88,7 +108,15 @@ The payload is normally well below the negotiated MTU. The ESP32 should validate
 - Sign-in, driver identity, assigned cars, trips, score, crash screen and warnings from the car are not part of this version (see `docs/ANDROID_APP_GUIDE.md`).
 - The production car unit accepts GPS (`0003`) from this app. It does not know `0007` (app use) and `0008` (road) yet, so these two are then shown on the phone only.
 
-## Changes in 1.2.0
+## Changes
+
+### 1.3.0
+
+New: phone use while driving is judged, warned about and reported (see the top); report page; driver name; automatic test on a
+virtual phone. The switch "App usage" now also needs the location permission, to know whether the car moves. New BLE message
+`PHONE_USE` with the fields of the server's event; the other messages did not change.
+
+### 1.2.0
 
 **Works without the car unit.** Position, speed, road limit and used apps are shown on the new card "ON THIS PHONE" and on the road card.
 In 1.1.0 nothing was shown until an ESP32 was connected.
