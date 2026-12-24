@@ -24,6 +24,16 @@ import com.google.android.gms.location.LocationServices
 import com.google.android.gms.location.Priority
 import com.smartfleet.driver.R
 import com.smartfleet.driver.ble.BleManager
+import com.smartfleet.driver.driving.AppRules
+import com.smartfleet.driver.driving.DriveRecorder
+import com.smartfleet.driver.driving.DrivingDetector
+import com.smartfleet.driver.driving.DrivingLog
+import com.smartfleet.driver.driving.DrivingReport
+import com.smartfleet.driver.driving.FrontApp
+import com.smartfleet.driver.driving.LogEntry
+import com.smartfleet.driver.driving.PhoneUse
+import com.smartfleet.driver.driving.PhoneUseMonitor
+import com.smartfleet.driver.driving.Watched
 import com.smartfleet.driver.gps.GpsPayload
 import com.smartfleet.driver.ui.MainActivity
 import com.smartfleet.driver.usage.ForegroundAppTracker
@@ -33,6 +43,7 @@ import com.smartfleet.driver.valhalla.GeoPoint
 import com.smartfleet.driver.valhalla.RoadTracker
 import com.smartfleet.driver.valhalla.ValhallaRoadClient
 import com.smartfleet.driver.valhalla.ValhallaRoadResult
+import java.util.Calendar
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -49,7 +60,8 @@ import org.json.JSONObject
  * Runs GPS, road lookup and app-use tracking from Start until Stop.
  *
  * It works without the car unit: everything is shown on the phone (LiveState). When the ESP32 is found, the same data is
- * also sent to it over BLE. Everything in this class runs on the main thread, except the reading of the usage log and
+ * also sent to it over BLE. While the car moves it checks which app is in front, warns the driver when that app is not
+ * allowed, and writes it into the driving log for the report. Everything in this class runs on the main thread, except the reading of the usage log and
  * the road request.
  */
 class SmartFleetService : Service() {
@@ -60,6 +72,14 @@ class SmartFleetService : Service() {
     private lateinit var ble: BleManager
     private lateinit var tracker: ForegroundAppTracker
     private val road = RoadTracker()
+    private val detector = DrivingDetector()
+    private val phoneUse = PhoneUseMonitor()
+    private val drive = DriveRecorder()
+    private val log by lazy { DrivingLog(filesDir) }
+    private var rules = AppRules()
+    private var watchedSince = 0L
+    private var watchedUntil = 0L
+    private var lastSavedAt = 0L
     private var connected = false
     private var shareGps = false
     private var shareUsage = false
@@ -86,6 +106,11 @@ class SmartFleetService : Service() {
         carNumber = savedCarNumber()
         LiveState.clear()
         LiveState.link = LiveState.Link.SEARCHING
+        runCatching {
+            log.recoverOpen()
+            log.removeOlderThan(System.currentTimeMillis() - KEEP_LOG_MS)
+        }.onFailure { Log.w(TAG, "driving log: ${it.message}") }
+        countToday()
         tracker = ForegroundAppTracker(this)
         ble = BleManager(
             context = this,
@@ -119,10 +144,12 @@ class SmartFleetService : Service() {
         }
         if (reconnectJob?.isActive != true) connectLoop()
 
-        if (shareGps || shareRoad) startLocation() else stopLocation()
+        startLocation()         // all three need it: app use is only judged while the car moves
 
+        rules = AppRules(prefs.getStringSet(KEY_ALLOWED_BY_HAND, emptySet()).orEmpty())
         if (!shareUsage) {
             usageJob?.cancel()
+            endWatching()
             LiveState.currentApp = null
         } else if (usageJob?.isActive != true) {
             tracker.reset()
@@ -171,7 +198,13 @@ class SmartFleetService : Service() {
             speedKmh = if (location.hasSpeed()) location.speed * 3.6f else null,
             atMillis = System.currentTimeMillis()
         )
+        val now = System.currentTimeMillis()
+        detector.onFix(LiveState.fix?.speedKmh, location.accuracy, now)
+        LiveState.driving = detector.isDriving
         if (location.accuracy > MAX_ACCURACY_METERS) return
+        if (shareUsage) {
+            drive.onFix(GeoPoint(location.latitude, location.longitude), LiveState.fix?.speedKmh, detector.isDriving, now)?.let(::store)
+        }
         if (shareGps && connected) ble.sendGps(GpsPayload.from(location))
         if (shareRoad) followRoad(location)
     }
@@ -209,11 +242,6 @@ class SmartFleetService : Service() {
     }
 
     private fun stopLocation() {
-        if (!shareGps && !shareRoad) {
-            lastLocation = null
-            LiveState.fix = null
-            LiveState.gpsProblem = ""
-        }
         if (!locationStarted) return
         fused.removeLocationUpdates(locationCallback)
         locationStarted = false
@@ -283,6 +311,7 @@ class SmartFleetService : Service() {
                     val events = withContext(Dispatchers.Default) { runCatching { tracker.poll() }.getOrDefault(emptyList()) }
                     events.forEach(::onUsage)
                 }
+                checkPhoneUse()
                 delay(1_000L)
             }
         }
@@ -290,7 +319,8 @@ class SmartFleetService : Service() {
 
     private fun onUsage(item: UsageEvent) {
         when (item.type) {
-            "APP_OPEN", "APP_ACTIVE" -> LiveState.currentApp = item.appLabel
+            "APP_OPEN", "APP_ACTIVE" -> LiveState.currentApp =
+                FrontApp(item.packageName, item.appLabel, rules.groupOf(item.packageName, item.category))
             "APP_CLOSED" -> {
                 LiveState.currentApp = null
                 if (item.durationSeconds >= 1) LiveState.add(
@@ -319,6 +349,102 @@ class SmartFleetService : Service() {
         ble.sendPhoneUsage(json.toString().toByteArray(Charsets.UTF_8))
     }
 
+    // ------------------------------------------------------------------------------------------- phone use while driving
+
+    /** Every second: which app is in front, does the car move, and is that allowed? */
+    private fun checkPhoneUse() {
+        val now = System.currentTimeMillis()
+        val driving = detector.update(now)
+        LiveState.driving = driving
+
+        // Without Usage Access or without GPS nobody knows what happens: that time must not look like good driving.
+        val gpsWorks = LiveState.fix?.let { now - it.atMillis <= GPS_NEEDED_MS } ?: false
+        LiveState.watching = gpsWorks && UsageAccess.isGranted(this)
+        if (LiveState.watching) {
+            if (watchedSince == 0L) watchedSince = now
+            watchedUntil = now
+        } else {
+            closeWatched()
+        }
+
+        val place = lastLocation?.let { GeoPoint(it.latitude, it.longitude) }
+        for (signal in phoneUse.update(LiveState.currentApp, driving && LiveState.watching, currentSpeedKmh(), place, now)) {
+            when (signal) {
+                is PhoneUseMonitor.Signal.Warn -> warnDriver(signal.app)
+                is PhoneUseMonitor.Signal.Finished -> finished(signal.use)
+            }
+        }
+        drive.closeAfterLongStop(now)?.let(::store)
+        if (now - lastSavedAt >= SAVE_OPEN_MS) {
+            lastSavedAt = now
+            runCatching { log.saveOpen(listOfNotNull(drive.current(), openWatched())) }
+        }
+    }
+
+    private fun finished(use: PhoneUse) {
+        store(use)
+        if (use.group.allowed) return
+        getSystemService(NotificationManager::class.java).cancel(WARNING_ID)
+        if (!connected) return
+        // The same message as the server's PHONE_USE event, for a car unit that passes it on.
+        val json = JSONObject()
+            .put("car", carNumber).put("type", "PHONE_USE").put("t", use.start / 1000L).put("kind", "app")
+            .put("app", use.packageName).put("label", use.label).put("category", use.group.text)
+            .put("dur", use.seconds).put("spd", use.topKmh)
+        if (use.latitude != null && use.longitude != null) {
+            json.put("lat", GpsPayload.rounded(use.latitude, 6)).put("lon", GpsPayload.rounded(use.longitude, 6))
+        }
+        ble.sendPhoneUsage(json.toString().toByteArray(Charsets.UTF_8))
+    }
+
+    private fun store(entry: LogEntry) {
+        runCatching { log.add(entry) }.onFailure { Log.w(TAG, "driving log: ${it.message}") }
+        countToday()
+    }
+
+    private fun countToday() {
+        val now = System.currentTimeMillis()
+        val midnight = Calendar.getInstance().apply {
+            set(Calendar.HOUR_OF_DAY, 0); set(Calendar.MINUTE, 0); set(Calendar.SECOND, 0); set(Calendar.MILLISECOND, 0)
+        }.timeInMillis
+        LiveState.notAllowedToday = runCatching {
+            DrivingReport(log.read(midnight, now + 1), midnight, now).notAllowed.size
+        }.getOrDefault(0)
+    }
+
+    private fun openWatched() = if (watchedSince > 0L) Watched(watchedSince, watchedUntil) else null
+
+    private fun closeWatched() {
+        openWatched()?.let(::store)
+        watchedSince = 0L
+    }
+
+    /** App-use watching ends: write down everything that is still running. */
+    private fun endWatching() {
+        phoneUse.finish(System.currentTimeMillis())?.let(::finished)
+        drive.finish()?.let(::store)
+        closeWatched()
+        LiveState.watching = false
+        runCatching { log.saveOpen(emptyList()) }
+    }
+
+    /** A sound, a vibration and a short text. The driver does not have to read or tap anything. */
+    private fun warnDriver(app: FrontApp) {
+        val open = PendingIntent.getActivity(
+            this, 0, Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            PendingIntent.FLAG_IMMUTABLE
+        )
+        val warning = NotificationCompat.Builder(this, WARNING_CHANNEL)
+            .setContentTitle("Put the phone away")
+            .setContentText(app.label + " (" + app.group.text + ") is not allowed while driving.")
+            .setSmallIcon(android.R.drawable.ic_dialog_alert)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setContentIntent(open)
+            .setAutoCancel(true)
+            .build()
+        getSystemService(NotificationManager::class.java).notify(WARNING_ID, warning)
+    }
+
     // ------------------------------------------------------------------------------------------- permissions, notification
 
     private fun hasLocationPermission() = granted(Manifest.permission.ACCESS_FINE_LOCATION)
@@ -341,7 +467,7 @@ class SmartFleetService : Service() {
         }
         val device = ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
         val location = ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
-        val choices = if ((shareGps || shareRoad) && hasLocationPermission()) listOf(device or location, device, location)
+        val choices = if (hasLocationPermission()) listOf(device or location, device, location)
             else listOf(device)
         for (types in choices) {
             try {
@@ -355,8 +481,15 @@ class SmartFleetService : Service() {
     }
 
     private fun createChannel() {
-        getSystemService(NotificationManager::class.java).createNotificationChannel(
+        val manager = getSystemService(NotificationManager::class.java)
+        manager.createNotificationChannel(
             NotificationChannel(CHANNEL, "Smart Fleet sharing", NotificationManager.IMPORTANCE_LOW)
+        )
+        manager.createNotificationChannel(
+            NotificationChannel(WARNING_CHANNEL, "Phone use while driving", NotificationManager.IMPORTANCE_HIGH).apply {
+                enableVibration(true)
+                vibrationPattern = longArrayOf(0L, 400L, 200L, 400L)
+            }
         )
     }
 
@@ -387,6 +520,8 @@ class SmartFleetService : Service() {
 
     override fun onDestroy() {
         scope.cancel()
+        endWatching()
+        getSystemService(NotificationManager::class.java).cancel(WARNING_ID)
         stopLocation()
         ble.close()
         connected = false
@@ -415,14 +550,21 @@ class SmartFleetService : Service() {
         const val KEY_ROAD_CLASS = "osm_road_class"
         const val KEY_ROAD_STALE = "osm_road_stale"
         const val KEY_SERVICE_ACTIVE = "service_active"
+        const val KEY_DRIVER = "driver_name"
+        const val KEY_ALLOWED_BY_HAND = "allowed_apps_by_hand"
         const val KEY_DARK_MODE = "dark_mode"
         const val ACTION_UPDATE_SETTINGS = "com.smartfleet.driver.UPDATE_SHARING_SETTINGS"
         const val ACTION_STOP = "com.smartfleet.driver.STOP_SHARING"
         private const val TAG = "SmartFleet"
         private const val CHANNEL = "smart_fleet_sharing"
+        private const val WARNING_CHANNEL = "smart_fleet_warning"
         private const val NOTIFICATION_ID = 10
+        private const val WARNING_ID = 11
         private const val MAX_ACCURACY_METERS = 25f
         private const val SPEED_VALID_MS = 10_000L
         private const val ROAD_CONTEXT_HEARTBEAT_MS = 2_500L
+        private const val GPS_NEEDED_MS = 120_000L
+        private const val SAVE_OPEN_MS = 60_000L
+        private const val KEEP_LOG_MS = 30L * 24 * 3_600_000L
     }
 }

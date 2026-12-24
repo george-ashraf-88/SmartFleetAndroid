@@ -1,5 +1,7 @@
 package com.smartfleet.driver.service
 
+import com.smartfleet.driver.driving.FrontApp
+
 /**
  * What the running service knows right now, for the screen. It lives only in memory and never leaves the phone;
  * it is gone when sharing stops.
@@ -22,7 +24,12 @@ object LiveState {
     /** Why there is no position, in words for the driver; empty when everything is fine. */
     @Volatile var gpsProblem = ""
     @Volatile var roadStatus = ""
-    @Volatile var currentApp: String? = null
+    @Volatile var currentApp: FrontApp? = null
+    /** The car moves faster than 10 km/h. */
+    @Volatile var driving = false
+    /** Usage Access and GPS both work, so phone use while driving is really being watched. */
+    @Volatile var watching = false
+    @Volatile var notAllowedToday = 0
     @Volatile var recentApps: List<AppUse> = emptyList()
         private set
 
@@ -36,6 +43,8 @@ object LiveState {
         gpsProblem = ""
         roadStatus = ""
         currentApp = null
+        driving = false
+        watching = false
         recentApps = emptyList()
     }
 
